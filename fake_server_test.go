@@ -91,6 +91,36 @@ type fakePCloud struct {
 	discardUploads     bool // hash uploaded data without storing it
 	authFieldAfterFile bool // set when an upload sent a field after the file part
 	uploadedBytesCount int64
+
+	// replicaLag makes the next replicaLag getfilelink/listfolder requests
+	// after an upload or a delete answer from the state before that change,
+	// like a pCloud API server that has not caught up yet.
+	replicaLag int
+	replica    map[string]*fakeEntry
+	staleLeft  int
+}
+
+// beforeMutationLocked snapshots the current state for lagging reads.
+func (s *fakePCloud) beforeMutationLocked() {
+	if s.replicaLag <= 0 {
+		return
+	}
+	if s.staleLeft == 0 {
+		s.replica = make(map[string]*fakeEntry, len(s.entries))
+		for k, v := range s.entries {
+			s.replica[k] = v
+		}
+	}
+	s.staleLeft = s.replicaLag
+}
+
+// readViewLocked returns the entries a getfilelink/listfolder request sees.
+func (s *fakePCloud) readViewLocked() map[string]*fakeEntry {
+	if s.staleLeft > 0 {
+		s.staleLeft--
+		return s.replica
+	}
+	return s.entries
 }
 
 func newFakePCloud(t testing.TB) *fakePCloud {
@@ -370,7 +400,10 @@ func (s *fakePCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.mu.Lock()
+		live := s.entries
+		s.entries = s.readViewLocked()
 		meta, ok := s.buildMetadataLocked(p, recursive)
+		s.entries = live
 		s.mu.Unlock()
 		if !ok || !meta.IsFolder {
 			writeJSON(w, baseResponse{Result: 2005, Error: "Directory does not exist."})
@@ -412,6 +445,7 @@ func (s *fakePCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, baseResponse{Result: 2005, Error: "Directory does not exist."})
 			return
 		}
+		s.beforeMutationLocked()
 		if !s.discardUploads {
 			s.entries[full] = &fakeEntry{data: upload, modTime: mtime}
 		}
@@ -434,7 +468,7 @@ func (s *fakePCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case "/getfilelink":
 		s.mu.Lock()
-		e, ok := s.entries[p]
+		e, ok := s.readViewLocked()[p]
 		gen := s.linkGen
 		dead := s.deadHostFirst
 		s.mu.Unlock()
@@ -460,6 +494,7 @@ func (s *fakePCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, baseResponse{Result: 2009, Error: "File not found."})
 			return
 		}
+		s.beforeMutationLocked()
 		delete(s.entries, p)
 		s.mu.Unlock()
 		writeJSON(w, baseResponse{})

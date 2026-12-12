@@ -27,9 +27,11 @@ package pcloud
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -180,5 +182,30 @@ func liveImport(t *testing.T, ctx context.Context, conn *Connector) {
 		if got[rel] != want {
 			t.Errorf("%s = %q, want %q", rel, got[rel], want)
 		}
+	}
+}
+
+// TestLiveTLS needs no credentials: it checks, against the real pCloud API
+// hosts, that the client's TLS policy still connects and that credentials
+// travel over a post-quantum hybrid key exchange. A failure means pCloud
+// changed its TLS setup (or the policy regressed) and must be looked at.
+func TestLiveTLS(t *testing.T) {
+	for _, host := range []string{DefaultHostUS, DefaultHostEU} {
+		t.Run(host, func(t *testing.T) {
+			dialer := &tls.Dialer{NetDialer: &net.Dialer{Timeout: 15 * time.Second}, Config: newAPITLSConfig()}
+			conn, err := dialer.DialContext(t.Context(), "tcp", net.JoinHostPort(host, "443"))
+			if err != nil {
+				t.Fatalf("TLS 1.3 handshake with %s failed: %v", host, err)
+			}
+			defer conn.Close()
+			st := conn.(*tls.Conn).ConnectionState()
+			t.Logf("%s: %s", host, describeTLS(&st))
+			if st.Version != tls.VersionTLS13 {
+				t.Errorf("negotiated %s, want TLS 1.3", tls.VersionName(st.Version))
+			}
+			if !isPostQuantum(st.CurveID) {
+				t.Errorf("key exchange %s is not post-quantum: credentials sent to %s are exposed to harvest-now-decrypt-later", st.CurveID, host)
+			}
+		})
 	}
 }

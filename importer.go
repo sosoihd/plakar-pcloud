@@ -21,6 +21,7 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"strings"
 
 	"github.com/PlakarKorp/kloset/connectors"
 	"github.com/PlakarKorp/kloset/objects"
@@ -58,11 +59,22 @@ func (c *Connector) walkTree(ctx context.Context, currentPath string, meta Metad
 	}
 
 	for _, child := range meta.Contents {
+		if !isSafeEntryName(child.Name) {
+			// pCloud never produces such names; refuse them rather than let
+			// "..", "" or "a/b" move the entry elsewhere in the snapshot.
+			c.client.logf("skipping entry with invalid name %q in %s", child.Name, currentPath)
+			continue
+		}
 		if !c.walkTree(ctx, path.Join(currentPath, child.Name), child, records) {
 			return false
 		}
 	}
 	return true
+}
+
+// isSafeEntryName reports whether name is a single, non-special path element.
+func isSafeEntryName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\x00")
 }
 
 // emit sends one record, giving up when ctx is cancelled so that Import never
