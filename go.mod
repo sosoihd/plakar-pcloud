@@ -7,7 +7,7 @@ toolchain go1.26.12
 require (
 	github.com/PlakarKorp/go-kloset-sdk v1.1.0
 	github.com/PlakarKorp/kloset v1.1.15
-	github.com/dustin/go-humanize v1.0.1
+	github.com/dustin/go-humanize v1.1.0
 	golang.org/x/sync v0.25.0
 )
 
