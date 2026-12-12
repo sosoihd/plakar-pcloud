@@ -82,6 +82,16 @@ Provide exactly one of `access_token`, `auth`, or `username` + `password`.
   URL, a log line or an error message.
 - Credentials can only reach the official pCloud API hosts. A custom host must be
   set explicitly with `endpoint`, and plain HTTP is refused for official hosts.
+  HTTP redirects are only followed on the same host and scheme, so a redirect can
+  never replay a request body carrying credentials to another server.
+- Every connection to pCloud requires TLS 1.3 with certificate verification,
+  and classical P-256 key exchange is never offered.
+- The API hosts receive the credentials, so they must negotiate a hybrid
+  post-quantum key exchange (X25519MLKEM768 today): otherwise the handshake is
+  aborted before anything is sent. This also applies to a custom `endpoint`
+  over HTTPS. Download hosts receive no credentials and may fall back to
+  classical P-384 until pCloud finishes its migration. Run with `debug=true`
+  to see what each connection negotiated.
 - Credentials embedded in the location (`pcloud://user:pass@...`) are rejected.
   Prefer `plakar store add ... access_token=...` so the secret is not stored in
   the location string.
@@ -124,6 +134,10 @@ plakar at @mypcloudstore backup ~/Documents
   4xxx/5xxx errors) are retried with exponential backoff. Interrupted or stalled
   downloads resume from the last received byte. Every upload is verified against
   the size and SHA-1 checksum reported by pCloud.
+- **Reads its own writes.** Some pCloud API servers answer from a slightly
+  older state for about a second after an upload or a delete. The connector
+  remembers what it just changed and retries a read that contradicts it, so a
+  file is always visible to the process that wrote it.
 - **Large files** are streamed without being buffered. Files up to 8 MiB are
   retried as a whole on failure. Larger files cannot be replayed and are
   reported as failed if the transfer breaks.
@@ -170,6 +184,13 @@ afterwards:
 ```bash
 PCLOUD_ACCESS_TOKEN=... PCLOUD_REGION=eu make test-live
 PCLOUD_USERNAME=... PCLOUD_PASSWORD=... PCLOUD_REGION=eu make test-live
+```
+
+On macOS the token can stay in the keychain instead of the environment:
+
+```bash
+security add-generic-password -U -s plakar-pcloud-test -a pcloud -w   # prompts for the token
+make test-live-keychain PCLOUD_REGION=eu
 ```
 
 ## License

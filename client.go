@@ -63,6 +63,13 @@ const (
 	maxBufferedUpload = 8 << 20
 
 	maxErrorBody = 4096
+
+	// pCloud API servers are not all read-after-write consistent: for about a
+	// second after an upload or a delete, some of them still answer from the
+	// previous state (getfilelink reports "file not found", listings miss the
+	// new file). Reads that contradict a change this client made less than
+	// consistencyWindow ago are retried.
+	consistencyWindow = 15 * time.Second
 )
 
 var (
@@ -76,7 +83,26 @@ var (
 	errChecksumMismatch = errors.New("pcloud: uploaded file checksum mismatch")
 	errIdleTimeout      = errors.New("pcloud: transfer stalled")
 	errSizeMismatch     = errors.New("pcloud: source size does not match declared size")
+	errUnsafeRedirect   = errors.New("pcloud: refusing redirect to another host or scheme")
 )
+
+const maxRedirects = 10
+
+// checkRedirect only follows redirects that stay on the same scheme and host.
+// net/http strips the Authorization header when a redirect leaves the
+// original domain, but it replays the body of a 307/308 POST, which carries
+// the session token or the password digest: such a redirect must never be
+// followed to a different server, nor downgraded to plain HTTP.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("pcloud: stopped after %d redirects", maxRedirects)
+	}
+	orig := via[0].URL
+	if req.URL.Scheme != orig.Scheme || !strings.EqualFold(req.URL.Host, orig.Host) {
+		return errUnsafeRedirect
+	}
+	return nil
+}
 
 // APIError represents an error returned by the pCloud JSON API.
 type APIError struct {
@@ -252,7 +278,8 @@ type Client struct {
 	username    string
 	password    string
 	debug       bool
-	httpClient  *http.Client
+	httpClient  *http.Client // API host: credentials, post-quantum only
+	dlClient    *http.Client // download hosts: no credentials
 
 	maxRetries  int
 	retryBase   time.Duration
@@ -268,6 +295,13 @@ type Client struct {
 	mu      sync.Mutex
 	ensured map[string]struct{}
 	links   map[string]downloadLink
+	recent  map[string]recentChange
+}
+
+// recentChange records a file this client just wrote or deleted.
+type recentChange struct {
+	at      time.Time
+	deleted bool
 }
 
 // ClientConfig holds settings to initialize a pCloud Client.
@@ -303,29 +337,21 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		host = DefaultHostUS
 	}
 
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.MaxIdleConns = 128
-		transport.MaxIdleConnsPerHost = 64
-		transport.DialContext = (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext
-		transport.TLSHandshakeTimeout = 15 * time.Second
-		// pCloud may take a while to acknowledge a large upload, but a server
-		// that never answers must not hang the backup forever.
-		transport.ResponseHeaderTimeout = 5 * time.Minute
-		// Session resumption avoids full TLS handshakes when the EU API
-		// closes connections after each request.
-		transport.TLSClientConfig = &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			ClientSessionCache: tls.NewLRUClientSessionCache(256),
-		}
+	// API requests carry the credentials and must use a post-quantum key
+	// exchange; downloads carry none and may fall back to a classical one.
+	var httpClient, dlClient *http.Client
+	if cfg.HTTPClient == nil {
 		// No overall http.Client timeout: it would also cap the time spent
 		// streaming a large body. Stalls are detected by the idle watchdog.
-		httpClient = &http.Client{Transport: transport}
+		httpClient = &http.Client{Transport: newTransport(newAPITLSConfig())}
+		dlClient = &http.Client{Transport: newTransport(newTLSConfig())}
+	} else {
+		// Never mutate the caller's client.
+		hc := *cfg.HTTPClient
+		httpClient, dlClient = &hc, &hc
 	}
+	httpClient.CheckRedirect = checkRedirect
+	dlClient.CheckRedirect = checkRedirect
 
 	maxRetries := cfg.MaxRetries
 	switch {
@@ -352,6 +378,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		password:    cfg.Password,
 		debug:       cfg.Debug || os.Getenv("PLAKAR_PCLOUD_DEBUG") != "",
 		httpClient:  httpClient,
+		dlClient:    dlClient,
 		maxRetries:  maxRetries,
 		retryBase:   retryBase,
 		retryMax:    defaultRetryMaxDelay,
@@ -359,7 +386,95 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		sleep:       sleepCtx,
 		ensured:     make(map[string]struct{}),
 		links:       make(map[string]downloadLink),
+		recent:      make(map[string]recentChange),
 	}, nil
+}
+
+// keyExchangeGroups lists the only key exchange mechanisms the client offers.
+//
+// Hybrid post-quantum groups come first: they stay secure as long as either
+// ML-KEM or the classical curve holds, which protects today's traffic against
+// "harvest now, decrypt later". The pCloud API hosts negotiate X25519MLKEM768.
+//
+// Classical groups remain as a fallback for the pCloud download hosts that do
+// not offer a hybrid group yet. Classical P-256 is deliberately absent; it is
+// only accepted inside a hybrid, where ML-KEM covers for it.
+//
+// The list is explicit rather than left to the Go defaults so that neither a
+// toolchain change nor GODEBUG=tlsmlkem=0 can silently drop the hybrids.
+var keyExchangeGroups = []tls.CurveID{
+	tls.X25519MLKEM768,
+	tls.SecP384r1MLKEM1024,
+	tls.SecP256r1MLKEM768,
+	tls.CurveP384,
+	tls.CurveP521,
+	tls.X25519,
+}
+
+// newTLSConfig returns the TLS policy for connections to the download hosts:
+// TLS 1.3 only, with the key exchange groups above. No credential is ever
+// sent over these connections.
+func newTLSConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: append([]tls.CurveID(nil), keyExchangeGroups...),
+		// Session resumption avoids full TLS handshakes when the EU API
+		// closes connections after each request.
+		ClientSessionCache: tls.NewLRUClientSessionCache(256),
+	}
+}
+
+// errClassicalKeyExchange is returned when the API host does not negotiate a
+// post-quantum key exchange. It is raised during the handshake, before any
+// request (and therefore any credential) is sent.
+var errClassicalKeyExchange = errors.New("pcloud: the API host did not negotiate a post-quantum key exchange; refusing to send credentials")
+
+// newAPITLSConfig returns the TLS policy for the API host, which receives
+// the credentials: as newTLSConfig, but the handshake is aborted unless a
+// hybrid post-quantum key exchange was negotiated.
+func newAPITLSConfig() *tls.Config {
+	cfg := newTLSConfig()
+	cfg.VerifyConnection = func(st tls.ConnectionState) error {
+		if !isPostQuantum(st.CurveID) {
+			return fmt.Errorf("%w (got %s)", errClassicalKeyExchange, st.CurveID)
+		}
+		return nil
+	}
+	return cfg
+}
+
+func newTransport(tlsConfig *tls.Config) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 64
+	transport.DialContext = (&net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.TLSHandshakeTimeout = 15 * time.Second
+	// pCloud may take a while to acknowledge a large upload, but a server
+	// that never answers must not hang the backup forever.
+	transport.ResponseHeaderTimeout = 5 * time.Minute
+	transport.TLSClientConfig = tlsConfig
+	return transport
+}
+
+// isPostQuantum reports whether a key exchange group is a hybrid
+// post-quantum one.
+func isPostQuantum(g tls.CurveID) bool {
+	return g == tls.X25519MLKEM768 || g == tls.SecP256r1MLKEM768 || g == tls.SecP384r1MLKEM1024
+}
+
+// describeTLS summarizes the negotiated TLS parameters for debug logs.
+func describeTLS(st *tls.ConnectionState) string {
+	if st == nil {
+		return "plaintext"
+	}
+	kind := "classical"
+	if isPostQuantum(st.CurveID) {
+		kind = "post-quantum hybrid"
+	}
+	return fmt.Sprintf("%s, %s key exchange (%s)", tls.VersionName(st.Version), st.CurveID, kind)
 }
 
 func (c *Client) logf(format string, args ...any) {
@@ -403,7 +518,7 @@ func isRetryable(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, errSizeMismatch) {
+	if errors.Is(err, errSizeMismatch) || errors.Is(err, errUnsafeRedirect) || errors.Is(err, errClassicalKeyExchange) {
 		return false
 	}
 	if errors.Is(err, errIdleTimeout) || errors.Is(err, errChecksumMismatch) {
@@ -646,6 +761,7 @@ func (c *Client) Close(ctx context.Context) error {
 		cancel()
 	}
 	c.httpClient.CloseIdleConnections()
+	c.dlClient.CloseIdleConnections()
 	return err
 }
 
@@ -737,8 +853,81 @@ func (c *Client) doJSON(req *http.Request, endpoint, logPath string, out *baseRe
 		c.logf("<- %s api error %d (%s) in %s", endpoint, out.Result, out.Error, time.Since(start).Round(time.Millisecond))
 		return &APIError{Result: out.Result, Message: out.Error}
 	}
-	c.logf("<- %s OK in %s", endpoint, time.Since(start).Round(time.Millisecond))
+	c.logf("<- %s OK in %s [%s]", endpoint, time.Since(start).Round(time.Millisecond), describeTLS(resp.TLS))
 	return nil
+}
+
+// Read-your-writes consistency.
+
+func (c *Client) noteChange(remotePath string, deleted bool) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, ch := range c.recent {
+		if now.Sub(ch.at) > consistencyWindow {
+			delete(c.recent, k)
+		}
+	}
+	c.recent[remotePath] = recentChange{at: now, deleted: deleted}
+}
+
+// forgetChanges drops what is known about remotePath and everything below.
+func (c *Client) forgetChanges(remotePath string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.recent {
+		if isContained(remotePath, k) {
+			delete(c.recent, k)
+		}
+	}
+}
+
+// recentlyWritten reports whether this client uploaded remotePath less than
+// consistencyWindow ago.
+func (c *Client) recentlyWritten(remotePath string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ch, ok := c.recent[remotePath]
+	return ok && !ch.deleted && time.Since(ch.at) <= consistencyWindow
+}
+
+// listingIsStale reports whether a listing of dir contradicts a recent change
+// made by this client: a file it just wrote is missing, or one it just
+// deleted is still there.
+func (c *Client) listingIsStale(dir string, meta *Metadata, recursive bool) bool {
+	expect := map[string]bool{} // path -> must be present
+	c.mu.Lock()
+	for p, ch := range c.recent {
+		if time.Since(ch.at) > consistencyWindow || p == dir || !isContained(dir, p) {
+			continue
+		}
+		if recursive || path.Dir(p) == dir {
+			expect[p] = !ch.deleted
+		}
+	}
+	c.mu.Unlock()
+	if len(expect) == 0 {
+		return false
+	}
+
+	present := map[string]bool{}
+	var walk func(parent string, items []Metadata)
+	walk = func(parent string, items []Metadata) {
+		for i := range items {
+			p := path.Join(parent, items[i].Name)
+			if _, ok := expect[p]; ok && !items[i].IsFolder {
+				present[p] = true
+			}
+			walk(p, items[i].Contents)
+		}
+	}
+	walk(dir, meta.Contents)
+	for p, want := range expect {
+		if present[p] != want {
+			return true
+		}
+	}
+	return false
 }
 
 // Metadata operations.
@@ -807,7 +996,24 @@ func (c *Client) ListFolder(ctx context.Context, remotePath string, recursive bo
 	return root, nil
 }
 
+// listFolder lists remotePath, retrying while the answer contradicts a change
+// this client just made. If the server never catches up, the last listing is
+// returned as is: someone else may have legitimately undone the change.
 func (c *Client) listFolder(ctx context.Context, remotePath string, recursive bool) (*Metadata, error) {
+	for attempt := 0; ; attempt++ {
+		meta, err := c.listFolderOnce(ctx, remotePath, recursive)
+		if err != nil || attempt >= c.maxRetries || !c.listingIsStale(remotePath, meta, recursive) {
+			return meta, err
+		}
+		d := c.backoff(attempt)
+		c.logf("listing of %s does not reflect a recent change yet, retrying in %s", remotePath, d)
+		if serr := c.sleep(ctx, d); serr != nil {
+			return nil, serr
+		}
+	}
+}
+
+func (c *Client) listFolderOnce(ctx context.Context, remotePath string, recursive bool) (*Metadata, error) {
 	params := url.Values{}
 	params.Set("path", remotePath)
 	if recursive {
@@ -893,13 +1099,18 @@ func (c *Client) DeleteFile(ctx context.Context, remotePath string) error {
 	params := url.Values{}
 	params.Set("path", remotePath)
 	var resp baseResponse
-	return c.call(ctx, "/deletefile", params, &resp)
+	if err := c.call(ctx, "/deletefile", params, &resp); err != nil {
+		return err
+	}
+	c.noteChange(remotePath, true)
+	return nil
 }
 
 // DeleteFolderRecursive deletes a folder and its contents at remotePath.
 func (c *Client) DeleteFolderRecursive(ctx context.Context, remotePath string) error {
 	remotePath = cleanRemotePath(remotePath)
 	c.forgetEnsured(remotePath)
+	c.forgetChanges(remotePath)
 	params := url.Values{}
 	params.Set("path", remotePath)
 	var resp baseResponse
@@ -1088,6 +1299,7 @@ func (c *Client) uploadOnce(ctx context.Context, dir, filename string, body io.R
 			return nil, fmt.Errorf("%w: sha1 %s, expected %s", errChecksumMismatch, resp.Checksums[0].SHA1, want)
 		}
 	}
+	c.noteChange(path.Join(dir, filename), false)
 	return meta, nil
 }
 
@@ -1138,7 +1350,15 @@ func (c *Client) resolveDownloadURLs(ctx context.Context, remotePath string, for
 	params := url.Values{}
 	params.Set("path", remotePath)
 	var resp baseResponse
-	if err := c.call(ctx, "/getfilelink", params, &resp); err != nil {
+	// A file this client just uploaded may not be visible yet on the API
+	// server answering this request: "not found" is then worth retrying.
+	notVisibleYet := func(err error) bool {
+		return errors.Is(err, fs.ErrNotExist) && c.recentlyWritten(remotePath)
+	}
+	err := c.retryIf(ctx, "/getfilelink (waiting for a recent upload to become visible)", notVisibleYet, func() error {
+		return c.call(ctx, "/getfilelink", params, &resp)
+	})
+	if err != nil {
 		return nil, err
 	}
 	if len(resp.Hosts) == 0 || resp.Path == "" {
@@ -1146,10 +1366,15 @@ func (c *Client) resolveDownloadURLs(ctx context.Context, remotePath string, for
 	}
 
 	urls := make([]string, 0, len(resp.Hosts))
+	if !strings.HasPrefix(resp.Path, "/") {
+		return nil, fmt.Errorf("pcloud getfilelink returned an invalid download path for %s", remotePath)
+	}
 	for _, h := range resp.Hosts {
-		if h != "" {
-			urls = append(urls, c.scheme+"://"+h+resp.Path)
+		if !isBareHost(h) {
+			c.logf("ignoring invalid download host %q", h)
+			continue
 		}
+		urls = append(urls, c.scheme+"://"+h+resp.Path)
 	}
 	if len(urls) == 0 {
 		return nil, fmt.Errorf("pcloud getfilelink returned no usable host for %s", remotePath)
@@ -1332,7 +1557,7 @@ func (c *Client) doDownload(ctx context.Context, dlURL string, offset, end int64
 		}
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.dlClient.Do(req)
 	if err != nil {
 		cancel()
 		return nil, 0, 0, redactError(err, true)
@@ -1345,6 +1570,7 @@ func (c *Client) doDownload(ctx context.Context, dlURL string, offset, end int64
 		return nil, 0, resp.StatusCode, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(msg))}
 	}
 
+	c.logf("download from %s [%s]", req.URL.Host, describeTLS(resp.TLS))
 	wd := c.newWatchdog(cancel)
 	body := io.ReadCloser(&watchedBody{rc: resp.Body, w: wd})
 	total := resp.ContentLength
@@ -1369,6 +1595,16 @@ func (c *Client) doDownload(ctx context.Context, dlURL string, offset, end int64
 		}
 	}
 	return body, total, resp.StatusCode, nil
+}
+
+// isBareHost reports whether h is a plain host[:port], so that it cannot
+// smuggle credentials, a path or a query into a download URL.
+func isBareHost(h string) bool {
+	if h == "" || strings.ContainsAny(h, "/\\@?# \t\r\n") {
+		return false
+	}
+	u, err := url.Parse("//" + h)
+	return err == nil && u.Host == h && u.User == nil && u.Path == ""
 }
 
 func cleanRemotePath(p string) string {

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"path"
 
 	"github.com/PlakarKorp/kloset/connectors/storage"
@@ -214,7 +215,11 @@ func (c *Connector) Get(ctx context.Context, res storage.StorageResource, mac ob
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 
-	offset, length := int64(rg.Offset), int64(rg.Length)
+	// Ranges are unsigned: reject any that would overflow int64 offsets.
+	if rg.Offset > math.MaxInt64-uint64(rg.Length) {
+		return nil, fmt.Errorf("pcloud: invalid range offset=%d length=%d", rg.Offset, rg.Length)
+	}
+	offset, length := int64(rg.Offset), int64(rg.Length) // #nosec G115 -- bounds checked above
 	if c.cache != nil && isCacheable(res) && length <= maxCachedRead {
 		data, err := c.cache.readRange(ctx, objPath, offset, length, func(ctx context.Context, off, n int64) ([]byte, error) {
 			return readAllFrom(c.client.OpenFile(ctx, objPath, off, n))
